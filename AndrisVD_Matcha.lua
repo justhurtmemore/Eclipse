@@ -1204,7 +1204,8 @@ end
 
 local UpdateDaggerAim, RenderDaggerTrajectory, RebuildDaggerGradient
 
-do
+-- Separate setup functions keep the main chunk below Luau's 200-local limit at -O0.
+local function InitDagger()
     local aimAnimations = {
         ["77303734522729"] = "Hold",
         ["87436543050891"] = "Hold",
@@ -1634,6 +1635,7 @@ do
         end
     end
 end
+InitDagger()
 
 local function RefreshWorld(now)
     local player = Players.LocalPlayer
@@ -1883,7 +1885,7 @@ end
 
 local UpdateInfoHud, RenderInfoHud
 
-do
+local function InitInfoHud()
     local style = {
         File = "vd_hud.txt",
         TitleHeight = 18,
@@ -2158,6 +2160,7 @@ do
         for i = used + 1, style.MaxLines do Show(rows[i], false) end
     end
 end
+InitInfoHud()
 
 local function PrintStats(now)
     if now < stats.Next then return end
@@ -2603,7 +2606,7 @@ AddJob("Dagger aim", true, function()
     end
 end)
 
-do
+local function InitVault()
     local keys = {"DISTANCE", "REPEAT_DISTANCE", "DOT", "MIN_SPEED", "ARRIVE_GRACE", "SIDESTEP_TIME"}
     local gameDefaults = {DISTANCE = 3.5, REPEAT_DISTANCE = 4, DOT = .7071067811865476, MIN_SPEED = 12.5, ARRIVE_GRACE = .12, SIDESTEP_TIME = .25}
     local fastPreset = {ARRIVE_GRACE = 1, SIDESTEP_TIME = 5}
@@ -2794,6 +2797,7 @@ do
         end
     end)
 end
+InitVault()
 
 do
     local keyS = 0x53
@@ -2887,7 +2891,7 @@ world.VeilAim.KeyHeld = function()
     return menu.Active(menu.Veil, false)
 end
 
-do
+local function CreateMenuRenderer()
     local modes = {"Blatant", "Legit"}
     local mainPages = {"Main", "Parry", "Veil"}
     local visualPages = {"ESP", "Highlighting"}
@@ -3008,10 +3012,13 @@ do
             menu.UnloadRequested = true
         end)
     end
+    return drawTab
+end
 
+do
     if not Running() then return end
     pcall(UI.RemoveTab, menu.Name)
-    local ok, err = pcall(UI.AddTab, menu.Name, drawTab)
+    local ok, err = pcall(UI.AddTab, menu.Name, CreateMenuRenderer())
     if not ok then
         guard.Unload("could not register Matcha UI: " .. tostring(err))
         return
