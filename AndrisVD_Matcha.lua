@@ -61,10 +61,17 @@ local HttpService = game:GetService("HttpService")
 local function FetchOffsets()
     local urls = {"https://offsets.imtheo.lol/" .. tostring(getrbxversion()) .. "/offsets.json", "https://offsets.imtheo.lol/offsets.json"}
     for _, url in urls do
-        local body = httpget(url)
-        if type(body) == "string" and string.sub(body, 1, 1) == "{" then
-            local decoded = HttpService:JSONDecode(body)
-            if type(decoded) == "table" and type(decoded.Offsets) == "table" then return decoded.Offsets end
+        local received, body = pcall(httpget, url)
+        if received and type(body) == "string" and body:match("^%s*{") then
+            local ok, decoded = pcall(function() return HttpService:JSONDecode(body) end)
+            if ok and type(decoded) == "table" and type(decoded.Offsets) == "table" then
+                local offsets = decoded.Offsets
+                -- Do not index malformed sections on startup.
+                for name, section in pairs(offsets) do
+                    if type(section) ~= "table" then offsets[name] = nil end
+                end
+                if next(offsets) then return offsets end
+            end
         end
     end
     print("[MatchaVD] couldn't load offsets, auto parry off")
@@ -73,9 +80,14 @@ end
 
 local O = FetchOffsets()
 local visibleOffset = 0x345
-local activeAnimationsOffset = tonumber(O.Animator and O.Animator.ActiveAnimations)
-local trackAnimationOffset = tonumber(O.AnimationTrack and O.AnimationTrack.Animation)
-local animationIdOffset = tonumber(O.Misc and O.Misc.AnimationId)
+local function AnimationField(value)
+    local n = tonumber(value)
+    if n and n > 0 and n < math.huge and n == math.floor(n) then return n end
+    return nil
+end
+local activeAnimationsOffset = AnimationField(O.Animator and O.Animator.ActiveAnimations)
+local trackAnimationOffset = AnimationField(O.AnimationTrack and O.AnimationTrack.Animation)
+local animationIdOffset = AnimationField(O.Misc and O.Misc.AnimationId)
 local childrenStartOffset = tonumber(O.Instance and O.Instance.ChildrenStart)
 local childrenEndOffset = tonumber(O.Instance and O.Instance.ChildrenEnd)
 local nameOffset = 0x68
@@ -101,7 +113,7 @@ local attackDefaults = {Windup = 0, Linger = .8, Height = 7}
 local parrySafety = .1
 local localRadius = 1.5
 local localHalfHeight = 2.5
-local parryTuning = {Prediction = .1, Range = 6.9, HumanizeMs = 40, PastTime = .3}
+local parryTuning = {Prediction = .1, Range = 6.9, HumanizeMs = 40, PastTime = 0}
 -- Matcha tracks the mode and state even when another page is selected.
 local menu = {Name = "Andris VD", UnloadRequested = false}
 function menu.Active(bind, unbound)
@@ -112,9 +124,22 @@ function menu.Active(bind, unbound)
     return isrbxactive() and bind:IsEnabled() == true
 end
 
+function parryTuning.ReadBind()
+    local bind = menu.Parry
+    local mode = bind and bind:GetType()
+    parryTuning.Click = false
+    if not bind or mode == "always" then return true end
+    local key = bind:GetKey()
+    if key == 0 or key == nil or tostring(key) == "Enum.KeyCode.Unknown" then return true end
+    parryTuning.Click = mode == "click"
+    return bind:IsEnabled() == true
+end
+
 function parryTuning.Active()
-    -- The parry shortcut was optional in the original menu.
-    return menu.Active(menu.Parry, true)
+    if not isrbxactive() then return false end
+    local ok, enabled = pcall(parryTuning.ReadBind)
+    parryTuning.BindError = not ok
+    return ok and enabled
 end
 
 local parryCooldown = 1
@@ -293,7 +318,7 @@ local function BlockU64(block, offset)
     return buffer.readu32(block, offset) + buffer.readu32(block, offset + 4) * 4294967296
 end
 
-local parry = {History = {}, LastParry = 0, NextRefresh = 0, AnimationIds = {}, CrouchAnimations = {
+local parry = {History = {}, LastParry = -math.huge, NextRefresh = 0, AnimationIds = {}, CrouchAnimations = {
     ["100014992013740"] = {Name = "Abysswalker lunge", Duration = 1.1, Range = 30},
 }, RenderHistory = {}, KillerRenderHistory = {}}
 parry.Dot = Drawing.new("Circle")
@@ -971,15 +996,61 @@ local function TeamName(player)
     return team and team.Name
 end
 
+function parry.Reset()
+    parry.Attack, parry.Crouch, parry.Killer, parry.LocalRoot = nil, nil, nil, nil
+    parry.LastKillerPosition, parry.LastKillerTime, parry.KillerVelocity = nil, nil, nil
+    parry.KillerPosition, parry.LocalPosition, parry.KillerRenderRoot = nil, nil, nil
+    parry.HasDagger, parry.NextRefresh, parry.Team = false, 0, nil
+    parryTuning.PastTime, parry.PingKnown = 0, false
+    table.clear(parry.History)
+    table.clear(parry.RenderHistory)
+    table.clear(parry.KillerRenderHistory)
+    table.clear(parry.AnimationIds)
+end
+
+function parry.UpdatePing()
+    local ok, raw = false, nil
+    if type(GetPingValue) == "function" then ok, raw = pcall(GetPingValue) end
+    local sample = ok and tonumber(raw) or nil
+    if not ok or not sample or sample ~= sample or sample < 0 or sample == math.huge then
+        parryTuning.PastTime, parry.PingKnown = 0, false
+        return
+    end
+    local seconds = math.min(sample / 1000, .6)
+    if parry.PingKnown then
+        seconds = parryTuning.PastTime + (seconds - parryTuning.PastTime) * .25
+    end
+    parryTuning.PastTime, parry.PingKnown = seconds, true
+end
+
+function parry.IsDagger(name)
+    return type(name) == "string" and name:lower():gsub("[%s_%-]", "") == "parryingdagger"
+end
+
+function parry.Equipped(player, character)
+    if not character then return false end
+    if character:FindFirstChild("Parrying Dagger") then return true end
+    if parry.IsDagger(ReadAttribute(player, "EquippedItem"))
+        or parry.IsDagger(ReadAttribute(character, "EquippedItem")) then return true end
+    for _, item in character:GetChildren() do
+        if parry.IsDagger(item.Name) then return true end
+    end
+    return false
+end
+
 local function RefreshParry()
     local player = Players.LocalPlayer
-    parry.Team = TeamName(player)
-    local character = player.Character
-    parry.LocalRoot = character and character:FindFirstChild("HumanoidRootPart")
-    parry.HasDagger = parry.LocalRoot ~= nil and (character:FindFirstChild("Parrying Dagger") ~= nil or ReadAttribute(player, "EquippedItem") == "Parrying Dagger")
+    local character = player and player.Character
+    local root = character and character:FindFirstChild("HumanoidRootPart")
+    if not root or TeamName(player) ~= "Survivors" then
+        parry.Reset()
+        return
+    end
+    if parry.LocalRoot and parry.LocalRoot.Address ~= root.Address then parry.Reset() end
+    parry.Team, parry.LocalRoot = "Survivors", root
+    parry.HasDagger = parry.Equipped(player, character)
     local killer
     for _, other in Players:GetPlayers() do
-        Yield()
         if other ~= player and TeamName(other) == "Killer" then
             local killerCharacter = other.Character
             local humanoid = killerCharacter and killerCharacter:FindFirstChild("Humanoid")
@@ -990,10 +1061,12 @@ local function RefreshParry()
         end
     end
     local old = parry.Killer
-    if killer and old and killer.Animator == old.Animator then
+    if killer and old and killer.Animator == old.Animator and killer.Root.Address == old.Root.Address then
         killer.Tracks = old.Tracks
     else
-        parry.Attack = nil
+        parry.Attack, parry.Crouch = nil, nil
+        parry.LastKillerPosition, parry.LastKillerTime, parry.KillerVelocity = nil, nil, nil
+        if old then table.clear(parry.AnimationIds) end
     end
     parry.Killer = killer
 end
@@ -1002,14 +1075,14 @@ local function ReadAnimationId(animation)
     local id = parry.AnimationIds[animation]
     if id then return id end
     id = string.match(ReadStdString(animation + animationIdOffset), "%d+") or ""
-    parry.AnimationIds[animation] = id
+    if id ~= "" then parry.AnimationIds[animation] = id end
     return id
 end
 
 local function StartAttack(config, now)
     local attack = parry.Attack
     if attack and now - attack.Started < .2 and attack.Config == config then return end
-    local ping = (tonumber(GetPingValue()) or 0) / 1000
+    local ping = parryTuning.PastTime
     local windup = config.Windup or attackDefaults.Windup
     local linger = config.Linger or attackDefaults.Linger
     parry.Attack = {
@@ -1032,13 +1105,14 @@ local function ScanKillerTracks(now)
         local track = memory_read("uintptr_t", node + 0x10)
         if Valid(track) then
             current[track] = true
-            if previous and not previous[track] then
+            if not previous or not previous[track] then
                 local animation = memory_read("uintptr_t", track + trackAnimationOffset)
                 local id = Valid(animation) and ReadAnimationId(animation)
                 local config = id and attackAnimations[id]
-                if config then StartAttack(config, now) end
+                if config and bAutoParry then StartAttack(config, now) end
+                if not id or id == "" then current[track] = nil end
                 local crouch = id and parry.CrouchAnimations[id]
-                if crouch then parry.Crouch = {Config = crouch, Ends = now + crouch.Duration} end
+                if previous and crouch then parry.Crouch = {Config = crouch, Ends = now + crouch.Duration} end
             end
         end
         node = memory_read("uintptr_t", node)
@@ -1048,14 +1122,15 @@ end
 
 local function PastLocalPosition(now)
     local history = parry.History
-    local chosen = history[1]
+    local target = now - parryTuning.PastTime
     for i = #history, 1, -1 do
-        if now - history[i].Time >= parryTuning.PastTime then
-            chosen = history[i]
-            break
+        local a, b = history[i], history[i + 1]
+        if a.Time <= target then
+            if not b or b.Time <= a.Time then return a.Position end
+            return a.Position:Lerp(b.Position, (target - a.Time) / (b.Time - a.Time))
         end
     end
-    return chosen and chosen.Position
+    return history[1] and history[1].Position
 end
 
 local function PredictedKiller(position)
@@ -1070,16 +1145,18 @@ local function AttackRadius(config)
 end
 
 local function PressParry()
-    local delay = math.random(0, math.max(0, math.floor(parryTuning.HumanizeMs))) / 1000
-    if delay > 0 then wait(delay) end
+    -- Only the release may outlive the current update.
     mouse2press()
-    wait(.07)
-    mouse2release()
+    task.spawn(function()
+        wait(.07)
+        mouse2release()
+    end)
 end
 
 local function CheckAttack(now)
     local attack = parry.Attack
-    if not attack or now < attack.Starts or now - parry.LastParry < parryCooldown then return end
+    if not attack or now < attack.Starts or now > attack.Ends or now - parry.LastParry < parryCooldown then return end
+    if attack.Due and now < attack.Due then return end
     local killerPosition = PredictedKiller(parry.KillerPosition)
     local localPosition = PastLocalPosition(now) or parry.LocalPosition
     if not killerPosition or not localPosition then return end
@@ -1089,15 +1166,30 @@ local function CheckAttack(now)
     local height = config.Height or attackDefaults.Height
     if math.abs(offset.Y) > height / 2 + localHalfHeight then return end
     if Vector3.new(offset.X, 0, offset.Z).Magnitude > radius then return end
+    -- Recheck the active attack and equipment instead of queuing a delayed click.
+    if not attack.Due then
+        local ms = parryTuning.Click and 0 or math.random(0, math.max(0, math.floor(parryTuning.HumanizeMs)))
+        attack.Due = math.min(attack.Ends, now + ms / 1000)
+        if attack.Due > now then return end
+    end
+    local player = Players.LocalPlayer
+    local character = player and player.Character
+    local root = character and character:FindFirstChild("HumanoidRootPart")
+    if not Running() or menu.UnloadRequested or not isrbxactive() or not guard.SameServer()
+        or not root or not parry.LocalRoot or root.Address ~= parry.LocalRoot.Address
+        or TeamName(player) ~= "Survivors" or not parry.Equipped(player, character) then
+        parry.Attack, parry.NextRefresh = nil, 0
+        return
+    end
     parry.Attack, parry.LastParry = nil, now
-    task.spawn(PressParry)
+    PressParry()
 end
 
 local function UpdateParry(now)
     if now >= parry.NextRefresh then
-        parry.NextRefresh = NextSlot(now, .12)
         RefreshParry()
-        parryTuning.PastTime = math.clamp((tonumber(GetPingValue()) or 0) / 1000, 0, .6)
+        parry.NextRefresh = NextSlot(now, .12)
+        if parry.LocalRoot then parry.UpdatePing() end
     end
     if not parry.Killer or parry.Team ~= "Survivors" then
         parry.Attack, parry.Crouch, parry.KillerPosition = nil, nil, nil
@@ -1105,7 +1197,7 @@ local function UpdateParry(now)
     end
     parry.KillerPosition = parry.Killer.Root.Position
     if not parry.KillerPosition then
-        parry.Killer, parry.Attack, parry.Crouch, parry.NextRefresh = nil, nil, nil, 0
+        parry.Reset()
         return false
     end
     local elapsed = now - (parry.LastKillerTime or 0)
@@ -1130,7 +1222,11 @@ local function UpdateParry(now)
     if bAutoParry or bAutoCrouch then ScanKillerTracks(now) else parry.Killer.Tracks = nil end
     if parry.Attack and now > parry.Attack.Ends then parry.Attack = nil end
     if parry.Crouch and now > parry.Crouch.Ends then parry.Crouch = nil end
-    if bAutoParry and parry.HasDagger and parryTuning.Active() then CheckAttack(now) end
+    if bAutoParry and parry.HasDagger and parryTuning.Active() then
+        CheckAttack(now)
+    else
+        parry.Attack = nil
+    end
     return true
 end
 
@@ -2580,8 +2676,7 @@ AddJob("Parry", true, function()
     end
     while Running() do
         if not (bAutoParry or bShowParryRange or bAutoCrouch) or not isrbxactive() then
-            parry.Attack, parry.Crouch, parry.KillerPosition, parry.Killer, parry.LocalRoot, parry.NextRefresh = nil, nil, nil, nil, nil, 0
-            table.clear(parry.History)
+            parry.Reset()
             Sleep(.5)
         elseif UpdateParry(tick()) then
             Sleep(1 / 60)
@@ -2891,6 +2986,23 @@ world.VeilAim.KeyHeld = function()
     return menu.Active(menu.Veil, false)
 end
 
+function parry.Status()
+    if not activeAnimationsOffset or not trackAnimationOffset or not animationIdOffset then
+        return "Unavailable: missing animation offsets"
+    end
+    if not bAutoParry then return "Off" end
+    if not isrbxactive() then return "Paused: game not focused" end
+    if not parryTuning.Active() then
+        return parryTuning.BindError and "Check keybind" or "Waiting for keybind"
+    end
+    if parry.Team ~= "Survivors" then return "Waiting for survivor" end
+    if not parry.HasDagger then return "Equip Parrying Dagger" end
+    if not parry.Killer then return "Waiting for killer" end
+    if not parry.Killer.Tracks then return "Waiting for animations" end
+    if not parry.PingKnown then return "Active (ping unavailable)" end
+    return "Active"
+end
+
 local function CreateMenuRenderer()
     local modes = {"Blatant", "Legit"}
     local mainPages = {"Main", "Parry", "Veil"}
@@ -2949,9 +3061,14 @@ local function CreateMenuRenderer()
     end
 
     local function parryPage(sec)
-        bAutoParry = sec:Toggle("vd_parry2", "React parry", bAutoParry).value
+        local enabled = sec:Toggle("vd_parry2", "React parry", bAutoParry).value
+        if enabled ~= bAutoParry then
+            parry.Attack, parry.NextRefresh = nil, 0
+            bAutoParry = enabled
+        end
         menu.Parry = sec:Keybind("vd_parry_kb", 0, "toggle")
         sec:Tip("Optional key. Right-click the bind to change mode.")
+        sec:Text(parry.Status())
         bShowParryRange = sec:Toggle("vd_parry_range", "Visualize react parry", bShowParryRange).value
         picker(sec, "vd_parry_col", parryRangeColor, function(c) parryRangeColor = c end)
         parryTuning.Prediction = sec:SliderFloat("vd_parry_predict", "Killer prediction (s)", 0, .5, parryTuning.Prediction, "%.2f").value
